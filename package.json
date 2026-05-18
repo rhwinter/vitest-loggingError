@@ -1,0 +1,14 @@
+{
+  "name": "vitest-passed-only-reporter-crash",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Minimal reproduction: silent: 'passed-only' + failing test with console output → TypeError: this.onUserConsoleLog is not a function",
+  "scripts": {
+    "test": "vitest run repro.test.js",
+    "repro:forced": "vitest run --config vitest.forced.config.js forced-repro.test.js"
+  },
+  "devDependencies": {
+    "vitest": "4.1.6"
+  }
+}
