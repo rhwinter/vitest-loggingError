@@ -1,15 +1,13 @@
 import { defineConfig } from 'vitest/config';
-import BrokenReporter from './broken-reporter.js';
+import brokenReporter from './broken-reporter.js';
 
-// Forced repro: prove the call site at base.ts logFailedTask is unguarded.
-//
-// We register a reporter whose `onUserConsoleLog` is undefined on the
-// instance, while leaving the inherited `logFailedTask` intact. When a
-// failing test has captured console output and silent === 'passed-only',
-// the unguarded `this.onUserConsoleLog(log, "failed")` call throws.
+// Forced reproduction of the crash observed when running daphne's tests via
+// the VSCode Vitest extension. The reporter passed in is a DefaultReporter
+// instance with `onUserConsoleLog` explicitly set to `undefined` — the exact
+// mutation the extension performs on every non-own reporter at worker init.
 export default defineConfig({
     test: {
         silent: 'passed-only',
-        reporters: [new BrokenReporter()],
+        reporters: [brokenReporter],
     },
 });

@@ -1,22 +1,61 @@
-# Vitest bug: `silent: 'passed-only'` crashes the reporter when a failed test has captured console output
+# `silent: 'passed-only'` reporter crash — caused by the VSCode Vitest extension shadowing `onUserConsoleLog`
 
 ## TL;DR
 
-When `silent: 'passed-only'` is configured and a failing test has at least one
-entry in `task.logs` (i.e. it called `console.log` / `console.error` / etc.
-before failing), the inherited `BaseReporter.logFailedTask` calls
-`this.onUserConsoleLog(log, "failed")` **without guarding that the method is
-defined on the receiver**. If `this.onUserConsoleLog` is undefined on the
-reporter instance for any reason, the call throws
-`TypeError: this.onUserConsoleLog is not a function`, which the dispatcher
-catches and emits as `Unhandled Reporter Error`. The captured logs that
-`silent: 'passed-only'` is supposed to replay are silently dropped.
+When tests are run through the **VSCode Vitest extension**, the extension's
+worker mutates every registered vitest reporter by assigning
+`onUserConsoleLog = undefined` as an instance property:
+
+```js
+// vitest.explorer-1.50.4/dist/workerNew.js (and workerLegacy.js)
+p.reporters.forEach(e => { e instanceof Z || (e.onUserConsoleLog = void 0) });
+```
+
+That shadows the inherited `BaseReporter.prototype.onUserConsoleLog`. Vitest's
+`BaseReporter.logFailedTask` then calls `this.onUserConsoleLog(log, "failed")`
+unguarded when `silent: 'passed-only'` is set and a failing test has captured
+console output, producing:
+
+```
+⎯⎯ Unhandled Reporter Error ⎯⎯
+TypeError: this.onUserConsoleLog is not a function
+ ❯ DefaultReporter.logFailedTask  …/base.ts logFailedTask
+ ❯ DefaultReporter.onTestCaseResult  …
+```
+
+The test run survives (the dispatcher catches the throw), but every failing
+test's captured logs — the exact output `passed-only` exists to surface — is
+silently dropped.
+
+Verified in our environment: when the same configuration is run from the CLI
+(no VSCode extension in the loop), `this.onUserConsoleLog` is defined and no
+crash occurs. The mutation done by the extension is the trigger.
+
+## Reports to file
+
+1. **Primary — VSCode Vitest extension (`vitest-dev/vscode`).** Don't shadow
+   `onUserConsoleLog` with `undefined`. The intent is to suppress duplicate
+   console output, which can be done without breaking the prototype contract:
+   - Assign a no-op function: `e.onUserConsoleLog = () => {}`.
+   - Or override `e.shouldLog = () => false` (already used by `BaseReporter`
+     to gate output).
+   - Or wrap the reporter in a proxy that filters the call rather than
+     deleting the method.
+
+2. **Secondary / defensive — vitest core.** The call site in
+   `BaseReporter.logFailedTask` should not assume `this.onUserConsoleLog`
+   remains defined on the receiver. Either guard it
+   (`this.onUserConsoleLog?.(log, "failed")`, only safe if combined with a
+   real delivery path so logs aren't silently dropped) or, preferably, route
+   the replay through the existing event broadcast
+   (`vitest.report("onUserConsoleLog", log)`), which doesn't depend on the
+   shape of any one reporter.
 
 ## Versions
 
-Reproduced on `vitest@4.0.18` and `vitest@4.1.6`. The buggy code path is
-identical in both versions and is also present on `main` (5.0.0-beta.2) at the
-same line of `packages/vitest/src/node/reporters/base.ts`.
+- `vitest@4.0.18` and `vitest@4.1.6` — code path identical and also present
+  on `main` (5.0.0-beta.2).
+- `vitest.explorer@1.50.4` — VSCode extension where the mutation lives.
 
 This repo pins `vitest@4.1.6`.
 
@@ -24,14 +63,17 @@ This repo pins `vitest@4.1.6`.
 
 ```sh
 npm install
-npm run repro:forced   # deterministic reproduction — always crashes
-npm test               # natural reproduction — exercises the same code path
+npm run repro:forced   # deterministic crash — mimics the extension's mutation
+npm test               # natural conditions, but only crashes when the
+                       # mutation is also present (i.e. real VSCode runs).
 ```
 
-## The bug
+## The buggy code
+
+### In vitest
 
 `packages/vitest/src/node/reporters/base.ts` → `logFailedTask`
-(in the installed dist: `node_modules/vitest/dist/chunks/index.UpGiHP7g.js:2238-2240`):
+(installed dist: `node_modules/vitest/dist/chunks/index.UpGiHP7g.js:2238-2240`):
 
 ```js
 logFailedTask(task) {
@@ -41,124 +83,101 @@ logFailedTask(task) {
 }
 ```
 
-The call to `this.onUserConsoleLog` is unguarded. The method is defined on
-`BaseReporter.prototype`, and `logFailedTask` is invoked via:
+The method is reachable on failing test cases, suites, and modules:
 
 - `BaseReporter.onTestCaseResult`  → `logFailedTask` on failed test cases
 - `BaseReporter.onTestSuiteResult` → `logFailedTask` on failed suites
 - `BaseReporter.onTestModuleEnd`   → `logFailedTask` on failed modules
 
-If anything in the prototype chain (a subclass, a registered peer reporter, an
-instance with a shadowing field) leaves `this.onUserConsoleLog` undefined at
-the moment `logFailedTask` runs, the call site throws.
+`onUserConsoleLog` is defined on `BaseReporter.prototype`. The unguarded call
+assumes it remains resolvable on the receiver. Nothing in vitest itself
+breaks that assumption — but the extension does.
+
+### In the VSCode extension
+
+`vitest.explorer-1.50.4/dist/workerNew.js`:
+
+```js
+p.reporters.forEach(e => {
+    e instanceof Z || (e.onUserConsoleLog = void 0)
+});
+```
+
+(Same pattern in `workerLegacy.js` with class `kn` instead of `Z`.) `Z` is
+the extension's own RPC reporter that forwards logs over `birpc` to the
+extension host UI. Reporters that are *not* `Z` get their
+`onUserConsoleLog` cleared so vitest's default terminal output doesn't
+double-print logs that the UI is already displaying.
+
+Setting the instance property to `undefined` (rather than a no-op function,
+or overriding the gating predicate) shadows the inherited method on
+`BaseReporter`, which is what makes `logFailedTask`'s call site crash.
 
 ## Reproductions
 
-### 1. Forced (deterministic) — `npm run repro:forced`
+### Forced — `npm run repro:forced`
 
-[broken-reporter.js](broken-reporter.js) defines a tiny reporter that extends
-`DefaultReporter` and shadows `onUserConsoleLog` with `undefined` on the
-instance. It does **not** override `logFailedTask`, so the inherited (buggy)
-method runs against `this` with the shadowed field.
+[broken-reporter.js](broken-reporter.js) constructs a `DefaultReporter`
+instance and assigns `onUserConsoleLog = undefined` on it, identical to the
+extension's mutation. [vitest.forced.config.js](vitest.forced.config.js)
+registers it as the sole reporter with `silent: 'passed-only'`.
+[forced-repro.test.js](forced-repro.test.js) has one failing test with a
+`console.log` before its assertion.
 
-```js
-import { DefaultReporter } from 'vitest/reporters';
-
-export default class BrokenReporter extends DefaultReporter {
-    onUserConsoleLog = undefined;
-}
-```
-
-[vitest.forced.config.js](vitest.forced.config.js) registers it as the sole
-reporter with `silent: 'passed-only'`. [forced-repro.test.js](forced-repro.test.js)
-contains one failing test that logs before its assertion.
-
-Actual output (truncated):
+Output:
 
 ```
 ⎯⎯ Unhandled Reporter Error ⎯⎯
 TypeError: this.onUserConsoleLog is not a function
- ❯ BrokenReporter.logFailedTask node_modules/vitest/dist/chunks/index.UpGiHP7g.js:2239:78
- ❯ BrokenReporter.onTestCaseResult node_modules/vitest/dist/chunks/index.UpGiHP7g.js:2229:50
- ❯ BrokenReporter.onTestCaseResult node_modules/vitest/dist/chunks/index.UpGiHP7g.js:3123:9
- ❯ Vitest.report  node_modules/vitest/dist/chunks/cli-api.B5majYba.js:13968:36
- ❯ TestRun.reportEvent node_modules/vitest/dist/chunks/cli-api.B5majYba.js:12653:85
- ❯ TestRun.updated     node_modules/vitest/dist/chunks/cli-api.B5majYba.js:12577:54
- ❯ Proxy.onTaskUpdate  node_modules/vitest/dist/chunks/cli-api.B5majYba.js:2725:9
+ ❯ ExtensionShadowedReporter.logFailedTask node_modules/vitest/dist/chunks/index.UpGiHP7g.js:2239:78
+ ❯ ExtensionShadowedReporter.onTestCaseResult node_modules/vitest/dist/chunks/index.UpGiHP7g.js:2229:50
+ ❯ ExtensionShadowedReporter.onTestCaseResult node_modules/vitest/dist/chunks/index.UpGiHP7g.js:3123:9
+ ❯ Vitest.report          node_modules/vitest/dist/chunks/cli-api.B5majYba.js:13968:36
+ ❯ TestRun.reportEvent    node_modules/vitest/dist/chunks/cli-api.B5majYba.js:12653:85
+ ❯ TestRun.updated        node_modules/vitest/dist/chunks/cli-api.B5majYba.js:12577:54
+ ❯ Proxy.onTaskUpdate     node_modules/vitest/dist/chunks/cli-api.B5majYba.js:2725:9
 ```
 
-This is a frame-for-frame match (modulo the reporter class name) of the stack
-observed in our project. The forced repro proves the call site is structurally
-unsafe.
+This is a frame-for-frame match (modulo the reporter class name) of the
+stack observed when running daphne's test suite through the VSCode Vitest
+extension.
 
-### 2. Natural — `npm test`
+### Natural — `npm test`
 
-[repro.test.js](repro.test.js) + [vitest.config.js](vitest.config.js) cover the
-documented trigger conditions:
+[repro.test.js](repro.test.js) + [vitest.config.js](vitest.config.js)
+exercise the three conditions vitest's code path requires:
 
 1. `test.silent === 'passed-only'` is set.
 2. A test transitions to `failed`.
-3. The failing test has at least one entry in `task.logs` (it called
-   `console.log` / `console.error` etc. via the captured streams).
+3. The failing test has at least one entry in `task.logs`.
 
-All three conditions hold when running `npm test`. In our project this
-combination crashes the default reporter consistently. The crash is not
-guaranteed to occur in every environment with the bare default reporter —
-because the natural failure mode requires `this.onUserConsoleLog` to actually
-be undefined on the receiver, which seems to depend on which reporters and
-proxies are registered in the dispatch chain (we noted `Proxy.onTaskUpdate` in
-our stack trace, hinting at the workspace/projects dispatcher proxy).
+Running from the CLI directly: no crash, because nothing has shadowed
+`onUserConsoleLog` on the receiver. Running through the VSCode extension:
+crash, because the extension's mutation has run.
 
-The forced repro above is the deterministic proof; the natural repro
-demonstrates the trigger surface.
+## How we confirmed the cause
 
-## Why we suspect a prototype-chain / dispatch issue
+We instrumented daphne's installed vitest dist (additively, keeping the
+existing guard so tests still pass) to dump the reporters list and the
+prototype-chain state of any reporter that hit the missing-method path:
 
-In our project the crashing instance was reported as `DefaultReporter` (which
-extends `BaseReporter` and therefore inherits `onUserConsoleLog`). Both
-`logFailedTask` and `onUserConsoleLog` are defined on the same
-`BaseReporter.prototype`. For `this.onUserConsoleLog` to be undefined while
-`this.logFailedTask` is defined, something must be selectively shadowing
-`onUserConsoleLog` on the receiver — most likely a peer reporter or wrapper
-that exposes `logFailedTask` (via inheritance) but not `onUserConsoleLog`,
-combined with the reporter dispatcher in `cli-api`:
-
-```js
-this.reporters.map(r => r[name]?.(...args))
+```
+[VITEST-DIAGNOSTIC] reporters list (n=1):
+  {"i":0,"hasOnUserConsoleLog":true,"hasOnTestCaseResult":true,
+   "hasLogFailedTask":true,
+   "chain":["MinimalReporter","MinimalReporter","DefaultReporter","BaseReporter","Object"]}
 ```
 
-A `Proxy.onTaskUpdate` frame appears in our stack, consistent with a workspace
-mode dispatch layer.
+CLI run: `hasOnUserConsoleLog: true` — the method is resolvable, the bug
+cannot fire. No reporter in the list lacks the method.
 
-We did not pin down the exact mechanism that drops `onUserConsoleLog` on the
-production receiver. The forced repro shows that the bare code path is unsafe
-regardless of mechanism.
+Grepping the VSCode Vitest extension dist for `onUserConsoleLog` then turned
+up the explicit `e.onUserConsoleLog = void 0` assignment in `workerNew.js`,
+which is the only place we could find that shadows the method.
 
-## Proposed fixes
+## Workaround we are using
 
-Order from most to least preferred:
-
-1. **Route the replay through the existing event broadcast.** Instead of
-   calling `this.onUserConsoleLog(log, "failed")` (which targets a single
-   reporter), emit the log via the same `vitest.report("onUserConsoleLog", log)`
-   path that originally produces these events. This preserves the
-   "captured-logs-on-failure" semantic of `passed-only` and avoids the
-   prototype-chain assumption entirely.
-
-2. **Document `onUserConsoleLog` as a required method on any reporter that
-   could be the receiver of `logFailedTask`,** and make the registration path
-   guarantee it. If `BaseReporter` is the contract holder, ensure the receiver
-   really is a `BaseReporter` subclass with the method intact.
-
-3. **Guard the call:** `this.onUserConsoleLog?.(log, "failed")`. This stops
-   the crash but silently drops the logs — strictly worse than the current
-   crash for end users, because they lose diagnostic output without warning.
-   Only acceptable if (1) is also implemented as the actual log delivery
-   mechanism.
-
-## Workaround currently in use
-
-A yarn patch on `dist/chunks/index.UpGiHP7g.js` replaces `logFailedTask` with:
+A yarn patch on `vitest@4.1.6`'s `dist/chunks/index.UpGiHP7g.js`:
 
 ```js
 logFailedTask(task) {
@@ -180,16 +199,10 @@ logFailedTask(task) {
 }
 ```
 
-The `typeof === "function"` guard alone stops the crash; the fallback
-preserves the "show captured logs on failure" semantic. The
-`VITEST_VSCODE === "true"` check is project-specific — the VSCode Vitest
-extension displays captured logs through its own UI, so a replay would
-duplicate them.
-
-## Impact in our project
-
-The bug was invisible for ~7 weeks of using `silent: 'passed-only'` because
-failing tests didn't happen to attach logs. Once a test that uses
-`console.log` to print diff diagnostics inside the assertion path started
-failing, every failure crashed the reporter, suppressing exactly the
-diagnostic output `passed-only` exists to surface.
+The `typeof === "function"` guard prevents the crash. The fallback preserves
+the "show captured logs on failure" semantic. The `VITEST_VSCODE` skip is
+project-specific: when the extension is the host, its own RPC reporter is
+already replaying logs through the UI, so replaying through the default
+reporter here would duplicate. Once the extension stops nuking the method,
+that skip can come out and the fallback can come out, leaving only the
+defensive guard or the suggested broadcast-based replay.

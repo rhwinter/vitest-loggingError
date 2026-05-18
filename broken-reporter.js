@@ -1,27 +1,30 @@
-// A minimal reporter that demonstrates the unguarded `this.onUserConsoleLog`
-// call site in BaseReporter.logFailedTask is structurally unsafe.
+// Simulate exactly what the VSCode Vitest extension does to vitest reporters.
 //
-// We import the real DefaultReporter, then create a subclass whose prototype
-// shadows `onUserConsoleLog` with `undefined`. This simulates the failure
-// mode the user saw in their project: a registered reporter that, for any
-// reason, doesn't have `onUserConsoleLog` resolvable on `this` at the time
-// the inherited `logFailedTask` runs.
+// In vitest.explorer-1.50.4 (and current main), the worker bootstrapper runs:
 //
-// The DefaultReporter still has `logFailedTask` (inherited from BaseReporter).
-// When `onTestCaseResult` fires for the failing test, it calls
-// `this.logFailedTask(task)`, which runs:
+//     p.reporters.forEach(e => {
+//         e instanceof Z || (e.onUserConsoleLog = void 0)
+//     });
 //
-//     if (this.silent === "passed-only")
-//         for (const log of task.logs || []) this.onUserConsoleLog(log, "failed");
+// (`Z` / `kn` is the extension's own RPC reporter class.) The intent is to
+// stop the default reporter from echoing console output to the terminal,
+// since the extension shows logs through its own UI channel. But the
+// extension does this by assigning `undefined` as an INSTANCE property,
+// which shadows the inherited `BaseReporter.prototype.onUserConsoleLog`.
 //
-// Since `this.onUserConsoleLog` is undefined on this instance, the call site
-// throws `TypeError: this.onUserConsoleLog is not a function` — which the
-// reporter dispatcher catches and prints as "Unhandled Reporter Error".
+// Vitest's BaseReporter.logFailedTask then crashes when:
+//   - silent: 'passed-only' is set, and
+//   - a failing test has captured console output (task.logs non-empty)
+//
+// because it calls `this.onUserConsoleLog(log, "failed")` unguarded.
 
 import { DefaultReporter } from 'vitest/reporters';
 
-export default class BrokenReporter extends DefaultReporter {
-    // Shadow the inherited method with `undefined`. The unguarded call site
-    // does `this.onUserConsoleLog(...)`, which throws when this is undefined.
-    onUserConsoleLog = undefined;
-}
+class ExtensionShadowedReporter extends DefaultReporter {}
+
+// This is the exact mutation pattern the VSCode extension uses.
+// We export the configured instance directly so the config can register it.
+const reporter = new ExtensionShadowedReporter();
+reporter.onUserConsoleLog = undefined;
+
+export default reporter;
